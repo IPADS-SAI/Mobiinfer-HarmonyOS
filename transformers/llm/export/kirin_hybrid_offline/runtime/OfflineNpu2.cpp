@@ -1,4 +1,5 @@
 #include "OfflineNpu2.hpp"
+#include "Prefill.hpp"
 #include "llmconfig.hpp"
 #include "llm/npu_chunk_executor.hpp"
 #include "rapidjson/document.h"
@@ -18,11 +19,12 @@ constexpr int H=2048;
 class FullVisionExecutor final : public INpuChunkExecutor {
 public:
     FullVisionExecutor(std::unique_ptr<KirinFullNpu::Backend> backend, KirinFullNpu::Log log,
-                       KirinFullNpu::Cancel cancel, std::shared_ptr<State> state)
+                       KirinFullNpu::Cancel cancel, std::shared_ptr<State> state, bool sharesPrefillBackend)
         : mVision(new Vision(std::move(backend), log, std::move(cancel))),
-          mLog(std::move(log)), mState(std::move(state)) {}
+          mLog(std::move(log)), mState(std::move(state)), mSharesPrefillBackend(sharesPrefillBackend) {}
+    std::shared_ptr<KirinFullNpu::Backend> backend() const { return mVision->backend(); }
     bool loadChunk(int index, const std::string& path) override {
-        mReady = index == 0 && mVision && mVision->load(path, mState->error);
+        mReady = index == 0 && mVision && mVision->load(path, mState->error, mSharesPrefillBackend);
         if (!mReady && mState->error.empty()) mState->error = "Invalid full vision executor load";
         if (!mReady && mLog) mLog("[OFFLINE_NPU2] level=error " + mState->error);
         return mReady;
@@ -54,6 +56,7 @@ private:
     KirinFullNpu::Log mLog;
     std::shared_ptr<State> mState;
     bool mReady = false;
+    bool mSharesPrefillBackend;
 };
 
 class Hybrid final : public Llm {
@@ -200,7 +203,30 @@ std::unique_ptr<Llm> create(const std::string& path,std::unique_ptr<KirinFullNpu
         if (!llm || !llm->set_config("{\"backend_type\":\"cpu\",\"prompt_cache\":false,\"visual_full_om\":true}")) {
             state->error = "Cannot construct CPU Omni for offline full vision"; return {};
         }
-        auto visual = std::make_shared<FullVisionExecutor>(std::move(backend), log, std::move(cancel), state);
+        const auto& marker = d["offline_npu2"];
+        const bool split = marker.HasMember("prefill_config");
+        if (split && (!qwen3vl || !marker["prefill_config"].IsString() ||
+                      std::string(marker["prefill_config"].GetString()) != "prefill/config.json" || !backend)) {
+            state->error = "Invalid Qwen3-VL split prefill config";
+            return {};
+        }
+        auto visual = std::make_shared<FullVisionExecutor>(std::move(backend), log, cancel, state, split);
+        if (split) {
+            // A single 256-token tile pays all 30 graph loads. On Kirin 9030
+            // even an ordinary 180-token prompt is materially faster on CPU.
+            if (!config->config_.contains("split_prefill_min_tokens") &&
+                !llm->set_config("{\"split_prefill_min_tokens\":257}")) {
+                state->error = "Cannot configure split prefill routing";
+                return {};
+            }
+            auto prefill = std::make_shared<SplitPrefill>(visual->backend(), log, cancel,
+                config->config_.value("split_prefill_prefetch", true));
+            if (!prefill->load(config->base_dir_ + "prefill/config.json")) {
+                state->error = "Invalid or incomplete Qwen3-VL split prefill assets";
+                return {};
+            }
+            llm->setPrefillExecutor(std::move(prefill));
+        }
         if (!llm->setNpuChunkExecutor(visual, {config->base_dir_ + "vision/config.json"})) {
             state->error = "MNN library lacks the full vision executor interface"; return {};
         }

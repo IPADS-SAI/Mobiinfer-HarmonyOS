@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(offline_npu2_host LANGUAGES CXX)
+find_package(Threads REQUIRED)
 get_filename_component(REPO "${CMAKE_CURRENT_LIST_DIR}/../../../../.." ABSOLUTE)
 set(MNN_HOST_LIBRARY "" CACHE FILEPATH "Host libMNN with CPU LLM/Omni enabled")
 if(NOT EXISTS "${MNN_HOST_LIBRARY}")
@@ -13,7 +14,7 @@ target_include_directories(offline_npu2 PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${REPO}
     ${REPO}/transformers/llm/engine/include
     ${REPO}/transformers/llm/export/kirin_llm_offline/runtime
     PRIVATE ${REPO}/transformers/llm/engine/src ${REPO}/3rd_party ${REPO}/3rd_party/imageHelper)
-target_link_libraries(offline_npu2 PUBLIC ${MNN_HOST_LIBRARY})
+target_link_libraries(offline_npu2 PUBLIC ${MNN_HOST_LIBRARY} Threads::Threads)
 get_filename_component(MNN_BUILD "${MNN_HOST_LIBRARY}" DIRECTORY)
 if(EXISTS "${MNN_BUILD}/libllm.so")
     target_link_libraries(offline_npu2 PUBLIC ${MNN_BUILD}/libllm.so ${MNN_BUILD}/express/libMNN_Express.so)

@@ -1,6 +1,6 @@
 # 本机模型目录
 
-更新日期：2026-11-12。
+更新日期：2026-11-28。
 
 本文件记录本机模型地址，不保存访问令牌或其他凭据。每次下载、生成、保存或迁移模型后，更新对应的模型地址及运行入口。下载模型、量化权重、导出图、中间模型和模型压缩包统一保存在 `/temp/models/`；项目工作目录不保存这些文件。
 
@@ -60,6 +60,16 @@
 | `/temp/models/archives/qwen3-vl-2b-eagle3-online-hiai-model.zip` | 已生成的 Qwen 运行模型压缩包 |
 
 项目中的 `outputs/qwen3-vl-2b-eagle3-hiai/` 仅保留原生库、头文件、说明和验证记录；不再保留 `model/` 副本或模型 ZIP。旧 `.artifacts/` 中的模型目录已迁走，后续命令使用本文件的新地址。
+
+### 麒麟 9030 分段预填充
+
+新部署包在 `/temp/models/Qwen3-VL-2B-Instruct-Eagle3-Kirin9030-SplitPrefill/`。App 的「离线 NPU」入口选择根目录 `config.json`，`config_cpu.json` 用于 CPU 对照。整包约 3.69 GB，包含原 FP16 单图视觉、30 张外置权重的 W4/group64 prefill 图，以及原 CPU 解码和 EAGLE 模型。
+
+端口修正版位于 `/temp/models/Qwen3-VL-2B-Instruct-Eagle3-Kirin9030-SplitPrefill-PortFix/`，只有 `prefill/config.json` 有内容变化。已经从 ModelScope 下载原包的 App 可以用 `outputs/qwen3-vl-split-prefill/port-binding-fix/prefill/config.json` 就地替换模型子目录内的同名文件。补丁保持原文件的 46,559 字节，适配 App 下载清单的大小检查。
+
+已发布到 [fengerhu1/Qwen3-VL-2B-Instruct-Eagle3-Kirin9030-SplitPrefill](https://modelscope.cn/models/fengerhu1/Qwen3-VL-2B-Instruct-Eagle3-Kirin9030-SplitPrefill)。`master` 的 `6119cf9c` 更新了 `prefill/config.json` 和 `release_manifest.json` 中对应的 SHA256。两个文件均已重新下载校验。首次发布的本机快照位于 `/temp/models/mobiinfer-work/qwen3vl_split_prefill_20261128_v2/publication/`。
+
+最终编译 manifest、ONNX 和 CPU 参考回放图位于 `/temp/models/mobiinfer-work/qwen3vl_split_prefill_20261128_v2/`。用于定位 DDK 输出头问题的中间候选位于同级 `qwen3vl_split_prefill_head_20261128/`、`qwen3vl_split_prefill_head128_20261128/` 和 `qwen3vl_split_prefill_headw4_20261128/`，第 3 段逐 token 缩放的独立构建在 `qwen3vl_split_prefill_rowscale_20261128/`。App 文件和测试步骤见 [分段预填充部署说明](docs/inference/qwen3-vl-split-prefill-kirin9030.md)。
 
 ## Qwen3.5-2B 与原生 MTP
 

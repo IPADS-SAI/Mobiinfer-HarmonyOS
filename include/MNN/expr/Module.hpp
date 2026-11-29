@@ -53,6 +53,18 @@ public:
         BackendConfig* config = nullptr;
     };
 
+    // Named replacements for stateless parts of a static graph. Stateful
+    // operators remain in the original pipeline, including across clones.
+    class SegmentExecutor {
+    public:
+        struct Segment {
+            std::vector<std::string> inputs, outputs;
+        };
+        virtual ~SegmentExecutor() = default;
+        virtual const std::vector<Segment>& segments() const = 0;
+        virtual bool run(size_t index, const VARPS& inputs, VARPS& outputs) = 0;
+    };
+
     struct Config {
         // Load module as dynamic, default static
         bool dynamic = false;
@@ -68,6 +80,8 @@ public:
 
         // base module
         const Module* base = nullptr;
+
+        std::shared_ptr<SegmentExecutor> segmentExecutor;
     };
     static Module* load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const uint8_t* buffer, size_t length, const Config* config = nullptr);
     static Module* load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const char* fileName, const Config* config = nullptr);

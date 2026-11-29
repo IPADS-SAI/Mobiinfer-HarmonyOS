@@ -109,6 +109,9 @@ public:
         }
         return true;
     }
+    bool isResident(const std::string& name) const override {
+        return resident.find(name) != resident.end();
+    }
     void releaseGraphs() override {
         resident.clear();
         restorePolicy();

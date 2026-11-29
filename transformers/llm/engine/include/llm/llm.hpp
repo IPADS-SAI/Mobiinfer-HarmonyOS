@@ -178,6 +178,13 @@ public:
     void reset();
     void tuning(TuneType type, std::vector<int> candidates);
     virtual std::vector<Express::VARP> forwardRaw(Express::VARP hiddenState, Express::VARP mask, Express::VARP inputPos, Express::VARPS extraArgs = {});
+    class PrefillExecutor : public Express::Module::SegmentExecutor {
+    public:
+        virtual void begin() = 0;
+        virtual void end() = 0;
+    };
+    // Install before load(). The ordinary CPU module remains the decode path.
+    void setPrefillExecutor(std::shared_ptr<PrefillExecutor> executor);
     Express::VARP forward(const std::vector<int>& input_ids, bool is_prefill = true);
     Express::VARP forward(MNN::Express::VARP input_embeds);
     void switchMode(Stage stage);
@@ -287,6 +294,8 @@ private:
     bool checkFile(const std::string& path, const char* name);
 
 private:
+    std::shared_ptr<PrefillExecutor> mPrefillExecutor;
+    std::shared_ptr<Express::Module> mPrefillModule;
     bool mInSpec = false;
     int mDraftLength = 4;
     std::shared_ptr<GenerationParams> mGenerateParam;

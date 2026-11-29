@@ -38,21 +38,26 @@ int main(int argc,char** argv) {
         auto state=std::make_shared<State>();
         // A vision-only/full-NPU config must never be mistaken for a CPU LLM package.
         assert(!create(argv[1],{},{},{},state) && !state->error.empty());
-        struct Counters {int probes=0,runs=0,releases=0;} counters;
+        struct Counters {int probes=0,runs=0,releases=0,configures=0,loads=0;} counters;
         struct Backend final:KirinFullNpu::Backend {
-            Counters& c; bool fail=false;
+            Counters& c; bool fail=false, failProbe=false, resident=false;
             explicit Backend(Counters& c):c(c){}
             void configure(const KirinFullNpu::BackendOptions& o) override {
+                resident=false; ++c.configures;
                 assert(o.maxResidentGraphs==1 && o.persistentKvBytes==0 && !o.incrementalKv);
             }
             bool probe(const KirinFullNpu::Graph& g,std::string&) override {
                 assert(g.name=="vision_full" && !g.weightDir.empty() && g.inputs.size()==6 && g.outputs.size()==2);
-                ++c.probes;return true;
+                ++c.probes;
+                if (failProbe) return false;
+                resident=true; ++c.loads; return true;
             }
-            void release() override {++c.releases;}
+            bool isResident(const std::string& name) const override { return name=="vision_full" && resident; }
+            void release() override {resident=false; ++c.releases;}
             bool run(const KirinFullNpu::Graph&,const std::vector<KirinFullNpu::View>& in,
                      std::vector<std::vector<float>>& out,std::string& error) override {
                 ++c.runs;assert(in.size()==6 && in[0].elements==608*1536);
+                if (!resident) {resident=true; ++c.loads;}
                 if(fail) {error="injected";return false;}
                 out={std::vector<float>(152*2048,1),std::vector<float>(3*152*2048,2)};return true;
             }
@@ -70,6 +75,29 @@ int main(int argc,char** argv) {
             backend->fail=false;assert(vision.run(argv[2],f,error));
         }
         assert(counters.releases==1);
+        counters = {};
+        backend = new Backend(counters);
+        {
+            Vision vision(std::unique_ptr<KirinFullNpu::Backend>(backend), {}, {});
+            Features f;
+            assert(vision.load(argv[1], error, true));
+            assert(counters.loads == 1 && counters.runs == 0 && backend->resident);
+            assert(vision.run(argv[2], f, error) && vision.run(argv[2], f, error));
+            assert(counters.loads == 1 && counters.configures == 1);
+            // A text-only or multimodal prefill can take the shared backend.
+            backend->releaseGraphs();
+            assert(vision.run(argv[2], f, error));
+            assert(counters.loads == 2 && counters.configures == 2);
+            backend->fail = true;
+            assert(!vision.run(argv[2], f, error) && !backend->resident);
+            backend->fail = false;
+            assert(vision.run(argv[2], f, error) && counters.loads == 3);
+            backend->failProbe = true;
+            assert(vision.load(argv[1], error, true) && error.empty() && !backend->resident);
+            assert(vision.run(argv[2], f, error) && counters.loads == 4);
+            assert(!vision.load(argv[1], error)); // dedicated ViT retains strict startup
+        }
+        std::cout<<"eager ViT, cache reuse, prefill eviction and deferred retry: PASS\n";
         std::cout<<"one vision session retained, zero NNRT KV, cancellation and retry: PASS\n";
     }
     std::cout << "image spans, 3 DeepStack layers, multi-image M-RoPE, malformed input: PASS\n";

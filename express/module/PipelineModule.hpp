@@ -67,6 +67,8 @@ private:
     std::vector<VARP> mInitVars;
     std::shared_ptr<Schedule::ScheduleInfo> mSharedConst;
     bool mSeperate = false;
+    std::shared_ptr<SegmentExecutor> mSegmentExecutor;
+    std::vector<int> mSegmentIndexes;
 };
 } // namespace Express
 } // namespace MNN

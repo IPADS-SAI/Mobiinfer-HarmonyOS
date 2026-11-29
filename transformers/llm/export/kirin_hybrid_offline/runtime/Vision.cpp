@@ -57,19 +57,22 @@ std::vector<uint8_t> resizeAxis(const std::vector<uint8_t>& src, int w, int h, i
 }
 }
 struct Vision::Impl {
-    std::unique_ptr<Backend> backend;
-    Log log; Cancel cancel; Graph graph; bool ready = false;
+    std::shared_ptr<Backend> backend;
+    BackendOptions options;
+    Log log; Cancel cancel; Graph graph; bool ready = false, sharesPrefillBackend = false;
     int deepstack = 3;
     std::vector<int32_t> indices;
     std::vector<float> weights, cosine, sine, mask;
-    void trace(const std::string& s) { if (log) log("[OFFLINE_NPU2] " + s); }
+    bool diagnosticsEnabled() const { return log && backend->diagnosticsEnabled(); }
+    void trace(const std::string& s) { if (diagnosticsEnabled()) log("[OFFLINE_NPU2] " + s); }
 };
 Vision::Vision(std::unique_ptr<Backend> backend, Log log, Cancel cancel) : impl(new Impl) {
     impl->backend = std::move(backend); impl->log = std::move(log); impl->cancel = std::move(cancel);
 }
 Vision::~Vision() { if (impl->backend) impl->backend->release(); }
 int Vision::deepstackCount() const { return impl->deepstack; }
-bool Vision::load(const std::string& path, std::string& error) {
+std::shared_ptr<Backend> Vision::backend() const { return impl->backend; }
+bool Vision::load(const std::string& path, std::string& error, bool sharesPrefillBackend) {
     auto& s = *impl; s.ready = false; error.clear();
     if (!s.backend) { error = "No NNRT vision backend"; return false; }
     rapidjson::Document d; auto content = text(path); d.Parse(content.c_str());
@@ -133,18 +136,32 @@ bool Vision::load(const std::string& path, std::string& error) {
     for (auto* v : {&s.weights,&s.cosine,&s.sine}) for (float x:*v)
         if (!std::isfinite(x)) { error="Nonfinite vision constants"; return false; }
     s.mask.assign(608*608,0);
-    BackendOptions options; options.maxResidentGraphs=1; options.residentModelBytes=size_t(v2 ? 1024 : 512)<<20;
-    options.persistentKvBytes=0; options.incrementalKv=false; s.backend->configure(options);
-    if (!s.backend->probe(s.graph,error)) { s.backend->release(); return false; }
+    s.options.maxResidentGraphs=1; s.options.residentModelBytes=size_t(v2 ? 1024 : 512)<<20;
+    s.options.persistentKvBytes=0; s.options.incrementalKv=false; s.backend->configure(s.options);
+    // probe constructs the executor, binds external weights and allocates I/O.
+    // On the split path text-only requests historically did not require a
+    // working vision device. Keep them usable if eager allocation fails.
+    const bool preloaded = s.backend->probe(s.graph, error);
+    if (!preloaded) {
+        s.backend->release();
+        if (!sharesPrefillBackend) return false;
+        s.trace("level=vision_preload_deferred graph=vision_full reason={" + error + "}");
+        error.clear();
+    }
+    s.sharesPrefillBackend = sharesPrefillBackend;
     s.ready=true;
-    s.trace("level=ready vision=single_external_weight_graph llm=cpu kv=cpu deepstack="+std::to_string(s.deepstack)+" grid=608x256");
+    if (s.diagnosticsEnabled()) s.trace(std::string("level=ready vision=single_external_weight_graph decode=cpu kv=cpu prefill=") +
+            (sharesPrefillBackend ? "offline_npu_with_cpu_attention" : "cpu") +
+            " vision_preloaded=" + (preloaded ? "1" : "0") + " deepstack=" +
+            std::to_string(s.deepstack) + " grid=608x256");
     return true;
 }
 bool Vision::run(const std::string& path, Features& features, std::string& error) {
     auto& s=*impl;
     if (!s.ready) { error="Vision not loaded"; return false; }
     if (s.cancel && s.cancel()) { error="cancelled"; return false; }
-    const auto begin=std::chrono::steady_clock::now();
+    const bool verbose = s.diagnosticsEnabled();
+    const auto begin = verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int w=0,h=0,c=0;
     if (!stbi_info(path.c_str(),&w,&h,&c) || w<1 || h<1 || int64_t(w)*h>64000000) { error="Invalid image or image exceeds 64 MP: "+path; return false; }
     auto* raw=stbi_load(path.c_str(),&w,&h,&c,3);
@@ -162,8 +179,17 @@ bool Vision::run(const std::string& path, Features& features, std::string& error
     }
     if (s.cancel && s.cancel()) { error="cancelled"; return false; }
     std::vector<std::vector<float>> outputs;
-    if (!s.backend->run(s.graph,{floats(patches),{DType::I32,s.indices.data(),s.indices.size()},
-            floats(s.weights),floats(s.cosine),floats(s.sine),floats(s.mask)},outputs,error)) return false;
+    // configure() clears resident sessions. Restore the vision policy only
+    // after prefill took the device or the opportunistic preload failed.
+    if (s.sharesPrefillBackend && !s.backend->isResident(s.graph.name)) {
+        s.backend->configure(s.options);
+    }
+    const bool executed = s.backend->run(s.graph,{floats(patches),{DType::I32,s.indices.data(),s.indices.size()},
+            floats(s.weights),floats(s.cosine),floats(s.sine),floats(s.mask)},outputs,error);
+    if (!executed) {
+        if (s.sharesPrefillBackend) s.backend->release();
+        return false;
+    }
     if (s.cancel && s.cancel()) { error="cancelled"; return false; }
     if (outputs.size()!=size_t(s.deepstack ? 2 : 1) || outputs[0].size()!=152*2048 ||
         (s.deepstack && outputs[1].size()!=3*152*2048)) { error="Invalid vision output sizes"; return false; }
@@ -171,8 +197,7 @@ bool Vision::run(const std::string& path, Features& features, std::string& error
     features.image=std::move(outputs[0]);
     features.deepstack.clear();
     if (s.deepstack) features.deepstack=std::move(outputs[1]);
-    s.trace("level=exec_ok graph=vision_full total_ms="+std::to_string(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()));
-    // Retain the only NPU graph across CPU prefill/decode and subsequent images.
+    if (verbose) s.trace("level=exec_ok graph=vision_full total_ms="+std::to_string(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count()));
     return true;
 }
 } // namespace OfflineNpu2

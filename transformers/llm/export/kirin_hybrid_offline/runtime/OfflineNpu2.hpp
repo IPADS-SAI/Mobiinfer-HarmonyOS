@@ -23,9 +23,10 @@ class Vision {
 public:
     Vision(std::unique_ptr<KirinFullNpu::Backend>, KirinFullNpu::Log, KirinFullNpu::Cancel = {});
     ~Vision();
-    bool load(const std::string& config, std::string& error);
+    bool load(const std::string& config, std::string& error, bool sharesPrefillBackend = false);
     bool run(const std::string& path, Features& features, std::string& error);
     int deepstackCount() const;
+    std::shared_ptr<KirinFullNpu::Backend> backend() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

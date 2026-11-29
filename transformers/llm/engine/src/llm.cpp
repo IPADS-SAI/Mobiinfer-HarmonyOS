@@ -338,6 +338,10 @@ bool Llm::checkFile(const std::string& path, const char* name) {
     return true;
 }
 
+void Llm::setPrefillExecutor(std::shared_ptr<PrefillExecutor> executor) {
+    mPrefillExecutor = std::move(executor);
+}
+
 bool Llm::load() {
     // check required files before loading
     std::string tokenizer_path = mConfig->tokenizer_file();
@@ -354,6 +358,7 @@ bool Llm::load() {
     // reference Backend owned by RuntimeManager. Releasing runtime first would
     // destroy the Backend, causing use-after-free when module destructor runs.
     mModulePool.clear();
+    mPrefillModule.reset();
     mModule.reset();
     initRuntime();
     // init module status
@@ -424,7 +429,19 @@ bool Llm::load() {
         inputNames.emplace_back("ple_embeddings");
     }
     mModule.reset(Module::load(inputNames, outputNames, model_path.c_str(), mRuntimeManager, &module_config));
+    if (mModule && mPrefillExecutor && mConfig->backend_type() == "cpu" &&
+        mConfig->config_.value("model_type", std::string()) == "qwen3_vl" && mBaseModule == nullptr) {
+        auto prefillConfig = module_config;
+        prefillConfig.base = mModule.get();
+        prefillConfig.segmentExecutor = mPrefillExecutor;
+        mPrefillModule.reset(Module::load(inputNames, outputNames, model_path.c_str(), mRuntimeManager,
+                                         &prefillConfig));
+    }
     mRuntimeManager->setExternalFile("");
+    if (mPrefillExecutor && !mPrefillModule) {
+        MNN_ERROR("[NPU_PREFILL] Cannot bind split prefill graph to the CPU decoder\n");
+        return false;
+    }
     if(nullptr == mModule) {
         MNN_ERROR("[Error]: Load module failed, please check model.\n");
         if(outputNames.size() > 1) {
@@ -690,7 +707,20 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
     }
     fflush(stdout);
 #endif
-    std::vector<Express::VARP> outputs = selectModule->onForward(inputs);
+    std::vector<Express::VARP> outputs;
+    const bool canSplitPrefill = mPrefillModule && !inDecode && mMeta->spec_block == 0 && !isAllLogists &&
+        mMeta->add == seqLen && mMeta->file_flag == KVMeta::NoChange;
+    const int splitMinTokens = canSplitPrefill ? mConfig->config_.value("split_prefill_min_tokens", 1) : 1;
+    if (canSplitPrefill && seqLen >= splitMinTokens) {
+        mPrefillExecutor->begin();
+        outputs = mPrefillModule->onForward(inputs);
+        mPrefillExecutor->end();
+    } else {
+        if (canSplitPrefill) {
+            MNN_PRINT("[NPU_PREFILL] route=cpu tokens=%d min_npu_tokens=%d\n", seqLen, splitMinTokens);
+        }
+        outputs = selectModule->onForward(inputs);
+    }
 #ifdef DBG_DEEPSTACK
     printf("[DBG_DEEPSTACK] Llm::forwardRaw after onForward: outputs=%zu\n", outputs.size());
     fflush(stdout);
@@ -1676,6 +1706,7 @@ Llm::~Llm() {
 #endif
     mGenerateParam.reset();
     mModulePool.clear();
+    mPrefillModule.reset();
     mModule.reset();
     mRuntimeManager.reset();
     mProcessorRuntimeManager.reset();

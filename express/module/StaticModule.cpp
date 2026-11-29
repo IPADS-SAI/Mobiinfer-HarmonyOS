@@ -189,6 +189,16 @@ static std::vector<std::shared_ptr<BufferStorage>> preRearrangeWeights( // NOLIN
             }
             case MNN::OpType_Attention:
             case MNN::OpType_LinearAttention: {
+                if (config.segmentExecutor && op->type() == MNN::OpType_Attention) {
+                    auto base = op->name() ? base_executions.find(makeExecutionCacheKey(op)) : base_executions.end();
+                    if (base == base_executions.end() || !backend->getMetaPtr() ||
+                        base->second->backend()->getMetaPtr() != backend->getMetaPtr() ||
+                        !cloneBaseExecution(exe, base_executions, op, backend, backupBackend)) {
+                        MNN_ERROR("Segmented prefill cannot share the CPU attention cache\n");
+                        return {};
+                    }
+                    break;
+                }
                 // KV Cache sharing: clone from source Attention's execution instead of creating new
                 if (op->type() == OpType_Attention && op->main_type() == OpParameter_AttentionParam) {
                     auto param = op->main_as_AttentionParam();
@@ -489,6 +499,9 @@ StaticModule::StaticModule(std::vector<int> inputs, std::vector<int> outputs,
     if (config.rearrange) {
         mResource->mBuffer =
             preRearrangeWeights(scheduleInfo, bnCache.cache.first.get(), bnCache.cache.second.get(), config);
+        if (config.segmentExecutor && mResource->mBuffer.empty()) {
+            return;
+        }
     } else {
         mResource->mBuffer = std::move(buffer);
     }

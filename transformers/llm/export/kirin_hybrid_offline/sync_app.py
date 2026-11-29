@@ -11,7 +11,8 @@ from pathlib import Path
 def sync(app, write=False):
     here = Path(__file__).resolve().parent
     root = here.parents[3]
-    sources = {name: here / 'runtime' / name for name in ('OfflineNpu2.hpp', 'OfflineNpu2.cpp', 'Vision.cpp', 'Protocol.cpp')}
+    sources = {name: here / 'runtime' / name for name in
+               ('OfflineNpu2.hpp', 'OfflineNpu2.cpp', 'Vision.cpp', 'Protocol.cpp', 'Prefill.hpp')}
     for name in ('llmconfig.hpp', 'ujson.hpp'):
         sources[name] = root / 'transformers/llm/engine/src' / name
     dest = app / 'entry/src/main/cpp/offline_npu2'

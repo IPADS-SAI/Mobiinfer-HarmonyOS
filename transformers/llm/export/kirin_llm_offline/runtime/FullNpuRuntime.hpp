@@ -80,6 +80,9 @@ public:
     virtual void release() = 0;
     // Phase boundary: discard model sessions, retaining reusable KV tensors.
     virtual void releaseGraphs() { release(); }
+    // Query on the same serialized execution path as run/configure. Used when
+    // vision and language phases share a backend and may evict each other's graphs.
+    virtual bool isResident(const std::string&) const { return false; }
 };
 
 struct Profile {

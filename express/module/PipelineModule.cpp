@@ -267,7 +267,11 @@ std::vector<VARP> PipelineModule::onForward(const std::vector<VARP>& inputs) {
             tempInputs[i] = mStack[stackInput];
             MNN_ASSERT(nullptr != tempInputs[i]);
         }
-        std::vector<VARP> tempOutputs = std::get<0>(m)->onForward(tempInputs);
+        std::vector<VARP> tempOutputs;
+        const int segment = mSegmentExecutor ? mSegmentIndexes[index] : -1;
+        if (segment < 0 || !mSegmentExecutor->run(segment, tempInputs, tempOutputs)) {
+            tempOutputs = std::get<0>(m)->onForward(tempInputs);
+        }
         if(tempOutputs.size() != std::get<2>(m).size()) {
             // Execute has error
             return {};
@@ -651,6 +655,132 @@ static std::vector<SubModuleInfo> _createSubModuleInfo(std::shared_ptr<BufferSto
     return submodule;
 }
 
+static bool buildSegmentedSchedule(const Net* net, const std::set<int>& inputs, const std::set<int>& outputs,
+                                   const std::set<int>& constants,
+                                   const std::vector<Module::SegmentExecutor::Segment>& segments,
+                                   std::vector<SubModuleInfo>& modules, std::vector<int>& segmentIndexes) {
+    if (segments.empty() || (net->subgraphs() && net->subgraphs()->size() != 0)) {
+        return false;
+    }
+    std::map<std::string, int> names;
+    std::vector<int> producer(net->tensorName()->size(), -1);
+    for (int i = 0; i < producer.size(); ++i) {
+        names.emplace(net->tensorName()->GetAsString(i)->str(), i);
+    }
+    for (int i = 0; i < net->oplists()->size(); ++i) {
+        const auto op = net->oplists()->GetAs<Op>(i);
+        if (needComputeOp(op)) {
+            for (auto tensor : *op->outputIndexes()) {
+                if (producer[tensor] >= 0) {
+                    return false;
+                }
+                producer[tensor] = i;
+            }
+        }
+    }
+    std::set<int> ready = inputs, usedAttention;
+    ready.insert(constants.begin(), constants.end());
+    auto append = [&](const std::set<int>& boundary, const std::vector<int>& targets,
+                      const std::vector<int>& orderedInputs, int segment) {
+        std::set<int> ops, dependencies;
+        std::function<bool(int)> visit = [&](int tensor) {
+            if (boundary.count(tensor)) {
+                if (!constants.count(tensor)) {
+                    dependencies.insert(tensor);
+                }
+                return true;
+            }
+            const int index = producer[tensor];
+            if (index < 0) {
+                return false;
+            }
+            if (!ops.insert(index).second) {
+                return true;
+            }
+            const auto op = net->oplists()->GetAs<Op>(index);
+            if (isBreakOp(op) || op->type() == OpType_LinearAttention) {
+                return false;
+            }
+            if (op->type() == OpType_Attention && (segment >= 0 || !usedAttention.insert(index).second)) {
+                return false;
+            }
+            if (op->inputIndexes()) {
+                for (auto input : *op->inputIndexes()) {
+                    if (!visit(input)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        for (auto target : targets) {
+            if (boundary.count(target) || !visit(target)) {
+                return false;
+            }
+        }
+        if (targets.empty()) {
+            return segment < 0;
+        }
+        SubModuleInfo module;
+        module.opList.assign(ops.begin(), ops.end());
+        module.outputs = targets;
+        if (segment >= 0) {
+            if (std::set<int>(orderedInputs.begin(), orderedInputs.end()) != dependencies) {
+                return false;
+            }
+            module.inputs = orderedInputs;
+        } else {
+            module.inputs.assign(dependencies.begin(), dependencies.end());
+        }
+        modules.emplace_back(std::move(module));
+        segmentIndexes.push_back(segment);
+        ready.insert(targets.begin(), targets.end());
+        return true;
+    };
+    auto resolve = [&](const std::vector<std::string>& strings, std::vector<int>& indexes) {
+        std::set<int> distinct;
+        for (const auto& name : strings) {
+            auto iter = names.find(name);
+            if (iter == names.end() || !distinct.insert(iter->second).second) {
+                return false;
+            }
+            indexes.push_back(iter->second);
+        }
+        return true;
+    };
+    for (int i = 0; i < segments.size(); ++i) {
+        std::vector<int> from, to, pending;
+        if (!resolve(segments[i].inputs, from) || !resolve(segments[i].outputs, to)) {
+            return false;
+        }
+        for (auto tensor : from) {
+            if (!ready.count(tensor)) {
+                pending.push_back(tensor);
+            }
+        }
+        if (!append(ready, pending, {}, -1)) {
+            return false;
+        }
+        for (auto tensor : to) {
+            if (ready.count(tensor)) {
+                return false;
+            }
+        }
+        auto boundary = constants;
+        boundary.insert(from.begin(), from.end());
+        if (!append(boundary, to, from, i)) {
+            return false;
+        }
+    }
+    std::vector<int> pending;
+    for (auto target : outputs) {
+        if (!ready.count(target)) {
+            pending.push_back(target);
+        }
+    }
+    return append(ready, pending, {}, -1);
+}
+
 struct ModuleRuntimeConfig {
     bool needGeometry;
     std::shared_ptr<Executor::RuntimeManager> rt;
@@ -712,7 +842,9 @@ static Module* _createSubModule(std::shared_ptr<BufferStorage> bufferStorage, co
 
     std::vector<std::shared_ptr<BufferStorage>> buffers = {bufferStorage};
 
-    return new StaticModule(info.inputs, info.outputs, std::move(buffers), std::move(scheduleInfo), sharedConst, std::move(modes), std::move(rt), config);
+    std::unique_ptr<StaticModule> result(new StaticModule(info.inputs, info.outputs, std::move(buffers),
+        std::move(scheduleInfo), sharedConst, std::move(modes), std::move(rt), config));
+    return config.segmentExecutor && !result->getSession() ? nullptr : result.release();
 }
 
 Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::vector<std::string>& outputs, const uint8_t* buffer, size_t length, const std::shared_ptr<MNN::Express::Executor::RuntimeManager> rtMgr, const Module::Config* config) {
@@ -846,7 +978,15 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
         return nullptr;
     }
     bool divideSuccess = true;
-    auto subModulesInfo = _createSubModuleInfo(bufferStorage, inputIndexes, outputIndexes, noneedComputeIndexes, sharedConst, divideSuccess);
+    std::vector<int> segmentIndexes;
+    std::vector<SubModuleInfo> subModulesInfo;
+    if (config->segmentExecutor) {
+        divideSuccess = buildSegmentedSchedule(net, inputIndexes, outputIndexes, noneedComputeIndexes,
+                                               config->segmentExecutor->segments(), subModulesInfo, segmentIndexes);
+    } else {
+        subModulesInfo = _createSubModuleInfo(bufferStorage, inputIndexes, outputIndexes, noneedComputeIndexes,
+                                             sharedConst, divideSuccess);
+    }
     if (!divideSuccess) {
         MNN_ERROR("Create module error\n");
         return nullptr;
@@ -854,6 +994,9 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
     std::vector<std::shared_ptr<Module>> subModules(subModulesInfo.size());
     for (int i=0; i<subModulesInfo.size(); ++i) {
         subModules[i].reset(_createSubModule(bufferStorage, subModulesInfo[i], subGraphMap, sharedConst, *config, modRuntime));
+        if (!subModules[i]) {
+            return nullptr;
+        }
     }
     bool needReplaceBackend = false;
     if (preReplaceConstTensor) {
@@ -903,6 +1046,8 @@ Module* PipelineModule::load(const std::vector<std::string>& inputs, const std::
         initVars.insert(std::make_pair(index, constVar));
     }
     auto result = new PipelineModule;
+    result->mSegmentExecutor = config->segmentExecutor;
+    result->mSegmentIndexes = std::move(segmentIndexes);
     result->mInputSize = inputs.size();
     /**
      Compute:
@@ -975,6 +1120,8 @@ Module* PipelineModule::clone(CloneContext* ctx) const {
     module->mStackSize = mStackSize;
     module->mInitVars = mInitVars;
     module->mSharedConst = mSharedConst;
+    module->mSegmentExecutor = mSegmentExecutor;
+    module->mSegmentIndexes = mSegmentIndexes;
     return this->cloneBaseTo(ctx, module);
 }
 
