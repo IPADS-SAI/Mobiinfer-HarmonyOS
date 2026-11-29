@@ -10,6 +10,7 @@
 #define MNNDefine_h
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #if defined(__APPLE__)
@@ -23,7 +24,13 @@
 #if defined(__OHOS__)
 #include <hilog/log.h>
 #define MNN_ERROR(format, ...) {char logtmp[4096]; snprintf(logtmp, 4096, format, ##__VA_ARGS__); OH_LOG_Print(LOG_APP, LOG_ERROR, LOG_DOMAIN, "MNNJNI", (const char*)logtmp);}
-#define MNN_PRINT(format, ...) {char logtmp[4096]; snprintf(logtmp, 4096, format, ##__VA_ARGS__); OH_LOG_Print(LOG_APP, LOG_DEBUG, LOG_DOMAIN, "MNNJNI", (const char*)logtmp);}
+#define MNN_PRINT(format, ...) do {                                                     \
+    if (MNNInferenceDebugLoggingEnabled()) {                                           \
+        char logtmp[4096];                                                            \
+        snprintf(logtmp, sizeof(logtmp), format, ##__VA_ARGS__);                       \
+        OH_LOG_Print(LOG_APP, LOG_DEBUG, LOG_DOMAIN, "MNNJNI", "%{public}s", logtmp);   \
+    }                                                                                 \
+} while (0)
 #else
 #include <android/log.h>
 #define MNN_ERROR(format, ...) __android_log_print(ANDROID_LOG_ERROR, "MNNJNI", format, ##__VA_ARGS__)
@@ -34,6 +41,9 @@
 #include <syslog.h>
 #define MNN_PRINT(format, ...) syslog(LOG_WARNING, format, ##__VA_ARGS__); fprintf(stderr, format, ##__VA_ARGS__)
 #define MNN_ERROR(format, ...) syslog(LOG_WARNING, format, ##__VA_ARGS__); fprintf(stderr, format, ##__VA_ARGS__)
+#elif defined(__OHOS__)
+#define MNN_PRINT(format, ...) do { if (MNNInferenceDebugLoggingEnabled()) printf(format, ##__VA_ARGS__); } while (0)
+#define MNN_ERROR(format, ...) fprintf(stderr, format, ##__VA_ARGS__)
 #else
 #define MNN_PRINT(format, ...) printf(format, ##__VA_ARGS__)
 #define MNN_ERROR(format, ...) printf(format, ##__VA_ARGS__)
@@ -70,6 +80,19 @@ MNN_ERROR("Check failed: %s ==> %s\n", #success, #log); \
 #else
 #define MNN_PUBLIC __attribute__((visibility("default")))
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Controls HarmonyOS inference diagnostics. Enabled by default for native tools. */
+MNN_PUBLIC void MNNSetInferenceDebugLogging(int enabled);
+MNN_PUBLIC int MNNInferenceDebugLoggingEnabled(void);
+/* Monotonic counter of online NPU compilation starts, independent of logging. */
+MNN_PUBLIC uint32_t MNNOnlineNpuCompileCount(void);
+#ifdef __cplusplus
+}
+#endif
+
 #define STR_IMP(x) #x
 #define STR(x) STR_IMP(x)
 #define MNN_VERSION_MAJOR 3

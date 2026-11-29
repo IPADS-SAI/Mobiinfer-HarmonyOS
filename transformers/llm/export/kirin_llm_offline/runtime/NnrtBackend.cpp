@@ -22,6 +22,12 @@
 
 namespace KirinFullNpu {
 namespace {
+using Clock = std::chrono::steady_clock;
+
+double elapsedMs(Clock::time_point begin) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+}
+
 std::string returnCode(OH_NN_ReturnCode ret) {
     const char* name = ret == OH_NN_SUCCESS ? "OH_NN_SUCCESS" :
                        ret == OH_NN_FAILED ? "OH_NN_FAILED" :
@@ -38,7 +44,11 @@ std::string resourceSnapshot() {
         std::string line;
         while (std::getline(stream, line)) {
             for (const char* key : {"VmRSS:", "VmSize:", "MemAvailable:", "CmaFree:"}) {
-                if (line.compare(0, std::strlen(key), key) == 0) result += " " + line;
+                const auto length = std::strlen(key);
+                if (line.compare(0, length, key) != 0) continue;
+                std::istringstream value(line.substr(length));
+                size_t kib = 0;
+                if (value >> kib) result += " " + std::string(key, length - 1) + "_kib=" + std::to_string(kib);
             }
         }
     }
@@ -75,7 +85,8 @@ struct DeviceGraph {
 
 class NnrtBackend final : public Backend {
 public:
-    explicit NnrtBackend(Log log) : log(std::move(log)) {}
+    NnrtBackend(Log log, std::function<bool()> debug) : log(std::move(log)), debug(std::move(debug)) {}
+    bool diagnosticsEnabled() const override { return log && (!debug || debug()); }
     ~NnrtBackend() override {
         release();
         if (hiaiLibrary) dlclose(hiaiLibrary);
@@ -83,7 +94,7 @@ public:
     void configure(const BackendOptions& value) override {
         resident.clear(); kvBuffers.clear(); kvBytes = 0; options = value; configured = true;
         restorePolicy();
-        if (log) log("[FULL_NPU] level=cache_config max_graphs=" + std::to_string(effectiveGraphs) +
+        if (diagnosticsEnabled()) log("[FULL_NPU] level=cache_config max_graphs=" + std::to_string(effectiveGraphs) +
                      " model_budget_bytes=" + std::to_string(options.residentModelBytes) +
                      " kv_budget_bytes=" + std::to_string(effectiveKvBytes));
     }
@@ -138,10 +149,12 @@ public:
             outputs.push_back(std::move(assembled));
             return true;
         }
+        const bool verbose = diagnosticsEnabled();
+        const bool cacheHit = verbose && resident.find(g.name) != resident.end();
         auto* device = load(g, error, true);
         if (!device) return false;
         size_t kvWritten = 0, kvFull = 0;
-        auto copyBegin = std::chrono::steady_clock::now();
+        const auto copyBegin = verbose ? Clock::now() : Clock::time_point{};
         for (size_t i = 0; i < inputs.size(); ++i) {
             auto& dst = device->inputs[device->inputMap[i]];
             auto* buffer = OH_NNTensor_GetDataBuffer(dst.storage->handle);
@@ -153,19 +166,20 @@ public:
             size_t written = 0;
             if (!syncInput(src, g.inputs[i], dst.port.dtype, buffer, dst.incremental && options.incrementalKv,
                            dst.storage->sync, written, error)) return false;
-            if (src.cacheEpoch) { kvWritten += written; kvFull += dst.bytes; }
+            if (verbose && src.cacheEpoch) { kvWritten += written; kvFull += dst.bytes; }
         }
-        double copyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copyBegin).count();
+        const double copyMs = verbose ? elapsedMs(copyBegin) : 0;
         std::vector<NN_Tensor*> in, out;
         for (auto& t : device->inputs) in.push_back(t.storage->handle);
         for (auto& t : device->outputs) out.push_back(t.storage->handle);
-        auto runBegin = std::chrono::steady_clock::now();
+        const auto runBegin = verbose ? Clock::now() : Clock::time_point{};
         auto ret = OH_NNExecutor_RunSync(device->executor, in.data(), in.size(), out.data(), out.size());
-        double runMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - runBegin).count();
+        const double runMs = verbose ? elapsedMs(runBegin) : 0;
         if (ret != OH_NN_SUCCESS) {
             for (auto& t : device->inputs) t.storage->sync = {};
             error = "NNRT RunSync returned " + std::to_string(int(ret)); return false;
         }
+        const auto outputBegin = verbose ? Clock::now() : Clock::time_point{};
         outputs.clear();
         for (size_t index : device->outputMap) {
             auto& src = device->outputs[index];
@@ -181,19 +195,21 @@ public:
                 for (size_t j = 0; j < values.size(); ++j) values[j] = fromHalf(raw[j]);
             } else { error = "Unsupported integer output boundary"; return false; }
         }
-        if (log) log("[FULL_NPU] graph=" + g.name + " level=run_timing input_copy_ms=" + std::to_string(copyMs) +
-                     " run_sync_ms=" + std::to_string(runMs) + " kv_copied_bytes=" + std::to_string(kvWritten) +
-                     " kv_full_bytes=" + std::to_string(kvFull) + " persistent_kv_bytes=" + std::to_string(kvBytes) +
-                     " effective_max_graphs=" + std::to_string(effectiveGraphs) +
-                     " effective_kv_budget_bytes=" + std::to_string(effectiveKvBytes));
+        if (verbose && diagnosticsEnabled()) {
+            log("[FULL_NPU] graph=" + g.name + " level=run_timing cache_hit=" + std::to_string(cacheHit) +
+                " input_copy_ms=" + std::to_string(copyMs) + " run_sync_ms=" + std::to_string(runMs) +
+                " output_copy_ms=" + std::to_string(elapsedMs(outputBegin)) +
+                " kv_copied_bytes=" + std::to_string(kvWritten) + " kv_full_bytes=" + std::to_string(kvFull) +
+                " persistent_kv_bytes=" + std::to_string(kvBytes));
+        }
         return true;
     }
 private:
     using InitWeights = OH_NN_ReturnCode (*)(OH_NNExecutor*, const char*);
     Log log;
+    std::function<bool()> debug;
     void* hiaiLibrary = nullptr;
     InitWeights weightInit = nullptr;
-    std::string weightApiEvidence;
     BackendOptions options;
     int effectiveGraphs = 1; // A standalone backend remains conservative until configured.
     bool configured = false;
@@ -203,10 +219,7 @@ private:
     std::map<std::string, std::shared_ptr<TensorStorage>> kvBuffers;
 
     InitWeights externalWeightApi(std::string& evidence) {
-        if (weightInit) {
-            evidence = weightApiEvidence + " cached=1";
-            return weightInit;
-        }
+        if (weightInit) return weightInit;
         const char* version = HMS_HiAI_GetVersion();
         evidence = "hiai_version=" + std::string(version ? version : "unavailable");
         auto loaderError = []() {
@@ -241,7 +254,6 @@ private:
             if (dladdr(reinterpret_cast<void*>(weightInit), &provider) && provider.dli_fname)
                 evidence += " provider=" + std::string(provider.dli_fname);
             evidence += " result=success";
-            weightApiEvidence = evidence;
         } else {
             evidence += " result=unresolved";
         }
@@ -258,19 +270,14 @@ private:
     void restorePolicy() {
         const int graphs = configured ? std::max(1, options.maxResidentGraphs) : 1;
         const size_t budget = configured && options.incrementalKv ? options.persistentKvBytes : 0;
-        if (configured && log && (graphs != effectiveGraphs || budget != effectiveKvBytes))
-            log("[FULL_NPU] level=cache_policy_restore max_graphs=" + std::to_string(graphs) +
-                " kv_budget_bytes=" + std::to_string(budget));
         effectiveGraphs = graphs;
         effectiveKvBytes = budget;
     }
-    void evictOne(const Graph& g, const std::string& policy) {
+    void evictOne() {
         auto victim = std::min_element(resident.begin(), resident.end(), [](const auto& a, const auto& b) {
             return a.second->priority != b.second->priority ? a.second->priority < b.second->priority :
                    a.second->used < b.second->used;
         });
-        if (log) log("[FULL_NPU] graph=" + g.name + " level=resident_evict previous_graph=" +
-                     victim->first + " policy=" + policy);
         resident.erase(victim);
     }
     size_t residentBytes() const {
@@ -284,11 +291,11 @@ private:
         // or poison all subsequent requests/phases with single-model residency.
         if (!resident.empty()) {
             effectiveGraphs = std::max(1, std::min(effectiveGraphs, int(resident.size())));
-            evictOne(g, "resource_pressure");
+            evictOne();
         } else if (!kvBuffers.empty()) {
             kvBuffers.clear(); kvBytes = 0; effectiveKvBytes = 0;
         } else return false;
-        if (log) log("[FULL_NPU] graph=" + g.name + " level=cache_backoff reason=" + reason +
+        if (diagnosticsEnabled()) log("[FULL_NPU] graph=" + g.name + " level=cache_backoff reason={" + reason + "}" +
                      " max_graphs=" + std::to_string(effectiveGraphs) +
                      " persistent_kv_bytes=" + std::to_string(kvBytes) +
                      " kv_budget_bytes=" + std::to_string(effectiveKvBytes) + "; retrying_after_release");
@@ -299,27 +306,27 @@ private:
         auto previous = resident.find(g.name);
         if (previous != resident.end()) {
             previous->second->used = ++clock;
-            if (log) log("[FULL_NPU] graph=" + g.name + " level=cache_hit resident_models=" + std::to_string(resident.size()));
             return previous->second.get();
         }
-        auto trace = [&](const std::string& text) { if (log) log("[FULL_NPU] graph=" + g.name + " " + text); };
-        auto begin = std::chrono::steady_clock::now();
+        const bool verbose = diagnosticsEnabled();
+        auto trace = [&](const std::string& text) { if (diagnosticsEnabled()) log("[FULL_NPU] graph=" + g.name + " " + text); };
+        const auto begin = verbose ? Clock::now() : Clock::time_point{};
         struct stat fileInfo {};
         if (stat(g.path.c_str(), &fileInfo) != 0 || !S_ISREG(fileInfo.st_mode) || fileInfo.st_size <= 0) {
             error = "Offline graph file missing or empty: " + g.path;
-            trace("level=error " + error);
+            if (verbose) trace("level=error " + error);
             return nullptr;
         }
         InitWeights initWeights = nullptr;
         size_t modelBytes = size_t(fileInfo.st_size), weightBytes = 0;
+        std::string weightEvidence;
         if (!g.weightDir.empty()) {
             if (g.weightFiles.empty()) { error = "External weight file list is empty"; return nullptr; }
-            std::string evidence;
-            initWeights = externalWeightApi(evidence);
-            trace("level=load_step step=resolve_HMS_HiAIExecutor_InitWeights " + evidence);
+            initWeights = externalWeightApi(weightEvidence);
             if (!initWeights) {
-                error = "External-weight model requires HMS_HiAIExecutor_InitWeights; symbol lookup failed; " + evidence;
-                trace("level=error " + error); return nullptr;
+                error = "External-weight model requires HMS_HiAIExecutor_InitWeights; symbol lookup failed; " + weightEvidence;
+                if (verbose) trace("level=error " + error);
+                return nullptr;
             }
             for (const auto& name : g.weightFiles) {
                 const auto path = g.weightDir + "/" + name;
@@ -327,32 +334,38 @@ private:
                 if (stat(path.c_str(), &weights) != 0 || !S_ISREG(weights.st_mode) || weights.st_size <= 0 ||
                     uint64_t(weights.st_size) > std::numeric_limits<size_t>::max() - modelBytes) {
                     error = "External weight file missing, empty or oversized: " + path;
-                    trace("level=error " + error); return nullptr;
+                    if (verbose) trace("level=error " + error);
+                    return nullptr;
                 }
                 modelBytes += size_t(weights.st_size); weightBytes += size_t(weights.st_size);
             }
         } else if (!g.weightFiles.empty()) { error = "External weight directory is missing"; return nullptr; }
         if (modelBytes > options.residentModelBytes) {
             error = "Offline graph exceeds the configured model-file budget: " + g.path;
-            trace("level=error " + error); return nullptr;
+            if (verbose) trace("level=error " + error);
+            return nullptr;
         }
         // Reserve room before Build. Keep frequently reused LLM stages/head;
         // a pure LRU cache thrashes on a decoder cycle larger than its budget.
         while (!resident.empty() && (resident.size() >= size_t(effectiveGraphs) ||
                residentBytes() + modelBytes > options.residentModelBytes)) {
-            evictOne(g, "bounded_priority");
+            evictOne();
         }
-        const char* version = HMS_HiAI_GetVersion();
-        trace("level=load_begin path=" + g.path + " file_bytes=" + std::to_string(fileInfo.st_size) +
-              " external_weight_bytes=" + std::to_string(weightBytes) +
-              " hiai_version=" + (version ? version : "unavailable") +
-              " resident_models=" + std::to_string(resident.size()) + " resident_policy=bounded_priority" +
-              " effective_max_graphs=" + std::to_string(effectiveGraphs) +
-              " effective_kv_budget_bytes=" + std::to_string(effectiveKvBytes) + resourceSnapshot());
+        const auto residentBeforeLoad = resident.size();
+        auto traceLoadFailure = [&] {
+            if (verbose && diagnosticsEnabled()) {
+                trace("level=error reason={" + error + "} file_bytes=" + std::to_string(fileInfo.st_size) +
+                      " external_weight_bytes=" + std::to_string(weightBytes) +
+                      " resident_models=" + std::to_string(residentBeforeLoad) + resourceSnapshot() +
+                      (weightEvidence.empty() ? "" : " " + weightEvidence));
+            }
+        };
         auto compatibility = HMS_HiAICompatibility_CheckFromFile(g.path.c_str());
-        trace("level=load_step step=HMS_HiAICompatibility_CheckFromFile result=" + std::to_string(int(compatibility)));
         if (compatibility != HIAI_COMPATIBILITY_COMPATIBLE) {
-            error = "Offline graph incompatible with this device: " + g.name; return nullptr;
+            error = "Offline graph incompatible with this device: " + g.name +
+                    " compatibility=" + std::to_string(int(compatibility));
+            traceLoadFailure();
+            return nullptr;
         }
         size_t deviceId = 0; bool selected = false; const size_t* ids = nullptr; uint32_t count = 0;
         if (OH_NNDevice_GetAllDevicesID(&ids, &count) == OH_NN_SUCCESS && ids)
@@ -363,38 +376,29 @@ private:
                 }
             }
         if (!selected) { error = "HIAI_F NPU device not found"; return nullptr; }
-        trace("level=load_step step=select_device name=HIAI_F id=" + std::to_string(deviceId));
         OH_NNCompilation* compilation = OH_NNCompilation_ConstructWithOfflineModelFile(g.path.c_str());
         if (!compilation) { error = "Cannot construct offline model: " + g.name; return nullptr; }
         const char* step = "OH_NNCompilation_SetDevice";
         auto ret = OH_NNCompilation_SetDevice(compilation, deviceId);
-        auto traceStep = [&](const char* name, OH_NN_ReturnCode value) {
-            trace("level=load_step step=" + std::string(name) + " ret=" + returnCode(value));
-        };
-        traceStep(step, ret);
+        double buildMs = 0, weightMs = 0;
+        auto bandRet = OH_NN_SUCCESS;
         HiAI_ExecuteDevice order[] = {HiAI_ExecuteDevice::HIAI_EXECUTE_DEVICE_NPU};
         if (ret == OH_NN_SUCCESS) {
             step = "HMS_HiAIOptions_SetModelDeviceOrder";
             ret = HMS_HiAIOptions_SetModelDeviceOrder(compilation, order, 1);
-            traceStep(step, ret);
         }
         if (ret == OH_NN_SUCCESS) {
             step = "HMS_HiAIOptions_SetFallbackMode";
             ret = HMS_HiAIOptions_SetFallbackMode(compilation, HIAI_FALLBACK_DISABLED);
-            traceStep(step, ret);
         }
         if (ret == OH_NN_SUCCESS) {
             // Match the existing working ViT executor. Bandwidth preference is
             // advisory there too; it must not replace a Build failure/success.
-            auto bandRet = HMS_HiAIOptions_SetBandMode(compilation, HIAI_BANDMODE_NORMAL);
-            traceStep("HMS_HiAIOptions_SetBandMode_NORMAL", bandRet);
+            bandRet = HMS_HiAIOptions_SetBandMode(compilation, HIAI_BANDMODE_NORMAL);
             step = "OH_NNCompilation_Build";
-            trace("level=load_step step=" + std::string(step) + " state=begin" + resourceSnapshot());
-            auto buildBegin = std::chrono::steady_clock::now();
+            const auto buildBegin = verbose ? Clock::now() : Clock::time_point{};
             ret = OH_NNCompilation_Build(compilation);
-            traceStep(step, ret);
-            trace("level=load_timing step=" + std::string(step) + " elapsed_ms=" + std::to_string(
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildBegin).count()));
+            if (verbose) buildMs = elapsedMs(buildBegin);
         }
         if (ret != OH_NN_SUCCESS) {
             error = "step=" + std::string(step) + " ret=" + returnCode(ret) + " path=" + g.path;
@@ -403,41 +407,39 @@ private:
                 (ret == OH_NN_FAILED || ret == OH_NN_MEMORY_ERROR) && backoff(g, error)) {
                 error.clear(); return load(g, error, cacheKv);
             }
-            trace("level=error " + error + resourceSnapshot());
+            traceLoadFailure();
             return nullptr;
         }
         std::unique_ptr<DeviceGraph> device(new DeviceGraph);
-        trace("level=load_step step=OH_NNExecutor_Construct state=begin resident_models=" +
-              std::to_string(resident.size()) + resourceSnapshot());
+        const auto executorBegin = verbose ? Clock::now() : Clock::time_point{};
         device->executor = OH_NNExecutor_Construct(compilation);
+        const double executorMs = verbose ? elapsedMs(executorBegin) : 0;
         if (initWeights) device->compilation = compilation;
         else OH_NNCompilation_Destroy(&compilation);
-        trace(std::string("level=load_step step=OH_NNExecutor_Construct result=") +
-              (device->executor ? "success" : "nullptr"));
         if (!device->executor) {
             error = "step=OH_NNExecutor_Construct result=nullptr path=" + g.path;
             device.reset();
             if (backoff(g, error)) { error.clear(); return load(g, error, cacheKv); }
-            trace("level=error " + error + " resident_models=" + std::to_string(resident.size()) + resourceSnapshot());
+            traceLoadFailure();
             return nullptr;
         }
         if (initWeights) {
-            auto weightBegin = std::chrono::steady_clock::now();
+            const auto weightBegin = verbose ? Clock::now() : Clock::time_point{};
             ret = initWeights(device->executor, g.weightDir.c_str());
-            traceStep("HMS_HiAIExecutor_InitWeights", ret);
-            trace("level=load_timing step=HMS_HiAIExecutor_InitWeights elapsed_ms=" + std::to_string(
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - weightBegin).count()));
+            if (verbose) weightMs = elapsedMs(weightBegin);
             if (ret != OH_NN_SUCCESS) {
                 error = "step=HMS_HiAIExecutor_InitWeights ret=" + returnCode(ret) + " directory=" + g.weightDir;
                 device.reset();
                 if ((ret == OH_NN_MEMORY_ERROR || ret == OH_NN_FAILED) && backoff(g, error)) {
                     error.clear(); return load(g, error, cacheKv);
                 }
-                trace("level=error " + error); return nullptr;
+                traceLoadFailure();
+                return nullptr;
             }
         }
         size_t incrementalKvBytes = 0;
         int unknownKvFormats = 0;
+        const auto tensorsBegin = verbose ? Clock::now() : Clock::time_point{};
         for (bool input : {true, false}) {
             size_t count = 0;
             ret = input ? OH_NNExecutor_GetInputCount(device->executor, &count) : OH_NNExecutor_GetOutputCount(device->executor, &count);
@@ -470,15 +472,13 @@ private:
                                       name.find("recent_key_") == 0 || name.find("recent_value_") == 0;
                             if (kv && logical.shape.size() == 4 && named(tensor.port.name, name)) {
                                 tensor.incremental = true;
-                                incrementalKvBytes += bytes;
+                                if (verbose) incrementalKvBytes += bytes;
                                 OH_NN_Format format{};
                                 auto formatRet = OH_NNTensorDesc_GetFormat(desc, &format);
                                 if (formatRet == OH_NN_SUCCESS && effectiveKvBytes) {
                                     auto canonical = tensor.port; canonical.name = name;
                                     cacheKey = std::to_string(deviceId) + " format=" + std::to_string(int(format)) + " " + description(canonical);
-                                } else if (formatRet != OH_NN_SUCCESS) {
-                                    if (!unknownKvFormats) trace("level=kv_format_query ret=" + returnCode(formatRet) +
-                                        " reuse=executor_local cross_executor_reuse=disabled");
+                                } else if (verbose && formatRet != OH_NN_SUCCESS) {
                                     ++unknownKvFormats;
                                 }
                                 break;
@@ -503,22 +503,41 @@ private:
                     return nullptr;
                 }
                 tensor.bytes = bytes; tensors.push_back(tensor);
-                trace(std::string("level=tensor_desc direction=") + (input ? "input " : "output ") + description(tensor.port) + " bytes=" + std::to_string(bytes));
             }
         }
         std::vector<Port> inputPorts, outputPorts;
         for (const auto& t : device->inputs) inputPorts.push_back(t.port);
         for (const auto& t : device->outputs) outputPorts.push_back(t.port);
-        if (!bindPorts(g.inputs, inputPorts, {}, device->inputMap, error) ||
-            !bindPorts(g.outputs, outputPorts, g.aliases, device->outputMap, error)) return nullptr;
-        if (incrementalKvBytes) trace("level=kv_storage incremental_input_bytes=" + std::to_string(incrementalKvBytes) +
-            " persistent_pool_bytes=" + std::to_string(kvBytes) + " unknown_formats=" + std::to_string(unknownKvFormats));
-        trace("level=graph_ready cpu_fallback=disabled load_ms=" + std::to_string(
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count()));
+        const bool inputsBound = bindPorts(g.inputs, inputPorts, {}, device->inputMap, error);
+        if (!inputsBound || !bindPorts(g.outputs, outputPorts, g.aliases, device->outputMap, error)) {
+            if (verbose && diagnosticsEnabled()) {
+                std::string ports;
+                for (const auto& port : inputsBound ? outputPorts : inputPorts) {
+                    if (!ports.empty()) ports += ", ";
+                    ports += description(port);
+                }
+                trace("level=error step=bind_ports direction=" + std::string(inputsBound ? "output" : "input") +
+                      " reason={" + error + "} device_ports={" + ports + "}");
+            }
+            return nullptr;
+        }
+        if (verbose && diagnosticsEnabled()) {
+            trace("level=graph_ready cpu_fallback=disabled load_ms=" + std::to_string(elapsedMs(begin)) +
+                  " build_ms=" + std::to_string(buildMs) + " executor_construct_ms=" + std::to_string(executorMs) +
+                  " init_weights_ms=" + std::to_string(weightMs) + " prepare_tensors_ms=" + std::to_string(elapsedMs(tensorsBegin)) +
+                  " file_bytes=" + std::to_string(fileInfo.st_size) + " external_weight_bytes=" + std::to_string(weightBytes) +
+                  " resident_models=" + std::to_string(residentBeforeLoad) + " effective_max_graphs=" + std::to_string(effectiveGraphs) +
+                  " incremental_input_bytes=" + std::to_string(incrementalKvBytes) + " persistent_pool_bytes=" + std::to_string(kvBytes) +
+                  " unknown_kv_formats=" + std::to_string(unknownKvFormats) +
+                  (bandRet != OH_NN_SUCCESS ? " band_mode_ret=" + returnCode(bandRet) : "") +
+                  (weightEvidence.empty() ? "" : " " + weightEvidence));
+        }
         device->modelBytes = modelBytes; device->used = ++clock; device->priority = priority(g);
         auto* result = device.get(); resident[g.name] = std::move(device); return result;
     }
 };
 } // namespace
-std::unique_ptr<Backend> createNnrtBackend(Log log) { return std::unique_ptr<Backend>(new NnrtBackend(std::move(log))); }
+std::unique_ptr<Backend> createNnrtBackend(Log log, std::function<bool()> debug) {
+    return std::unique_ptr<Backend>(new NnrtBackend(std::move(log), std::move(debug)));
+}
 } // namespace KirinFullNpu

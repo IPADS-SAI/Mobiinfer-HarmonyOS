@@ -83,14 +83,14 @@
 
 #if HIAI_VERBOSE
 #define MNN_HIAI_LOG(fmt, ...) \
-    do { printf("[HIAI_V] " fmt "\n", ##__VA_ARGS__); fflush(stdout); } while (0)
+    do { if (MNNInferenceDebugLoggingEnabled()) printf("[HIAI_V] " fmt "\n", ##__VA_ARGS__); } while (0)
 #else
 #define MNN_HIAI_LOG(fmt, ...) do {} while (0)
 #endif
 
 #if HIAI_VERBOSE_V2
 #define MNN_HIAI_LOGV2(fmt, ...) \
-    do { printf("[HIAI_V] " fmt "\n", ##__VA_ARGS__); fflush(stdout); } while (0)
+    do { if (MNNInferenceDebugLoggingEnabled()) printf("[HIAI_V] " fmt "\n", ##__VA_ARGS__); } while (0)
 #else
 #define MNN_HIAI_LOGV2(fmt, ...) do {} while (0)
 #endif

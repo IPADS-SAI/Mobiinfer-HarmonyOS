@@ -11,10 +11,12 @@
 #include <MNN/AutoTime.hpp>
 #include <MNN/Interpreter.hpp>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <vector>
 #include "MNN_generated.h"
 #include "core/AutoStorage.h"
+#include "core/BackendCacheLog.hpp"
 #include "core/FileLoader.hpp"
 #include "core/OpCommonUtils.hpp"
 #include "core/Pipeline.hpp"
@@ -26,7 +28,35 @@
 #include "internal/logging/LogHelper.hpp"
 #endif // MNN_INTERNAL_ENABLED
 
+namespace {
+std::atomic<bool>& inferenceDebugLogging() {
+    static std::atomic<bool> enabled{true};
+    return enabled;
+}
+
+std::atomic<uint32_t>& onlineNpuCompileCount() {
+    static std::atomic<uint32_t> count{0};
+    return count;
+}
+} // namespace
+
+void MNNSetInferenceDebugLogging(int enabled) {
+    inferenceDebugLogging().store(enabled != 0, std::memory_order_relaxed);
+}
+
+int MNNInferenceDebugLoggingEnabled(void) {
+    return inferenceDebugLogging().load(std::memory_order_relaxed);
+}
+
+uint32_t MNNOnlineNpuCompileCount(void) {
+    return onlineNpuCompileCount().load(std::memory_order_relaxed);
+}
+
 namespace MNN {
+
+void notifyOnlineNpuCompileBegin() {
+    onlineNpuCompileCount().fetch_add(1, std::memory_order_relaxed);
+}
 
 struct Content {
     AutoStorage<uint8_t> buffer;

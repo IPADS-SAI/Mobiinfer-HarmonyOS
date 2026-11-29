@@ -871,8 +871,15 @@ bool HiaiForceV320(const Backend::Info& info,
     ErrorCode NPUBackend::runGraphOnce() const {
         if (!mGraphExecuted) {
             mGraphExecuted = true;
+            using Clock = std::chrono::steady_clock;
+            const bool verbose = MNNInferenceDebugLoggingEnabled();
+            const auto begin = verbose ? Clock::now() : Clock::time_point{};
             const int nativeCode = mExecutionStatus == NO_ERROR ? process(0) : -1;
             if (nativeCode != 0 && mExecutionStatus == NO_ERROR) mExecutionStatus = INVALID_VALUE;
+            if (verbose && mExecutionStatus == NO_ERROR && !mModelName.empty()) {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                logBackendCache("[NPU_ONLINE] level=exec_ok graph=%s process_ms=%.3f\n", mModelName.front().c_str(), ms);
+            }
             if (mNPURuntime->mHiAIOptions) mNPURuntime->mHiAIOptions->report(
                 MNN_HIAI_STAGE_EXECUTE, mExecutionStatus, mExecutionStatus == NO_ERROR ?
                 "HiAI execution completed" : "HiAI execution or input copy failed", nativeCode);
@@ -1997,10 +2004,7 @@ bool HiaiForceV320(const Backend::Info& info,
 #else
         MNN_HIAI_LOG("bulidIRModelAndLoad: [stage 6] model.Save() SKIPPED (HIAI_DEBUG off — saves RAM)");
 #endif
-        struct CompileNotice {
-            CompileNotice() { logBackendCache("[NPU_CACHE] compile_begin: 首次加载，在线编译中，请等待\n"); }
-            ~CompileNotice() { logBackendCache("[NPU_CACHE] compile_end\n"); }
-        } compileNotice;
+        OnlineNpuCompileNotice compileNotice;
         MNN_HIAI_LOG("bulidIRModelAndLoad: [stage 7] CreateModelBuff() START ...");
         bool createBufferSuc = ir_build.CreateModelBuff(model, om_model_buff);
 
@@ -2012,7 +2016,11 @@ bool HiaiForceV320(const Backend::Info& info,
             MNN_HIAI_LOG("bulidIRModelAndLoad: CreateModelBuff OK length=%u", (unsigned)om_model_buff.length);
         }
         MNN_HIAI_LOG("bulidIRModelAndLoad: [stage 8] BuildIRModel() START (this can take 30s-5min for large graphs) ...");
+        using Clock = std::chrono::steady_clock;
+        const bool verbose = MNNInferenceDebugLoggingEnabled();
+        const auto buildBegin = verbose ? Clock::now() : Clock::time_point{};
         bool buildIRSuc = ir_build.BuildIRModel(model, om_model_buff);
+        const auto loadBegin = verbose ? Clock::now() : Clock::time_point{};
         if (!buildIRSuc) {
             MNN_ERROR("[NPU] IR model build failed  \n");
             MNN_HIAI_LOG("bulidIRModelAndLoad: BuildIRModel FAILED (likely unsupported op attr, dtype or shape in graph)");
@@ -2036,6 +2044,12 @@ bool HiaiForceV320(const Backend::Info& info,
                      result == 0 ? "OK" : "FAILED");
         if (result == 0) {
             mModelName.push_back(modelName);
+            if (verbose) {
+                const double buildMs = std::chrono::duration<double, std::milli>(loadBegin - buildBegin).count();
+                const double loadMs = std::chrono::duration<double, std::milli>(Clock::now() - loadBegin).count();
+                logBackendCache("[NPU_CACHE] compiled: model=%s build_ms=%.3f load_and_io_ms=%.3f om_bytes=%u\n",
+                                modelName.c_str(), buildMs, loadMs, om_model_buff.length);
+            }
 #if MNN_HIAI_CACHE_OM_BY_CHUNK
             if (!omCachePath.empty()) {
                 if (WriteToOMFile(om_model_buff, omCachePath)) {
@@ -2226,7 +2240,11 @@ bool HiaiForceV320(const Backend::Info& info,
                 return INVALID_VALUE;
             }
         }
-        bool buildIRSuc = loadedFromV320Cache || ir_build.BuildIRModel(model, om_model_buff);
+        bool buildIRSuc = loadedFromV320Cache;
+        if (!loadedFromV320Cache) {
+            OnlineNpuCompileNotice compileNotice;
+            buildIRSuc = ir_build.BuildIRModel(model, om_model_buff);
+        }
         if (!buildIRSuc) {
             MNN_ERROR("[NPU] IR model build failed  \n");
             if (mNativeIoContext != nullptr) {

@@ -7,22 +7,31 @@
 #include <cstdio>
 
 namespace MNN {
+void notifyOnlineNpuCompileBegin();
+
 inline void logBackendCache(const char* format, ...) {
+    if (!MNNInferenceDebugLoggingEnabled()) return;
     char message[4096];
     va_list args;
     va_start(args, format);
     std::vsnprintf(message, sizeof(message), format, args);
     va_end(args);
 #if defined(__OHOS__) && defined(MNN_USE_LOGCAT)
-    OH_LOG_Print(LOG_APP, LOG_INFO, LOG_DOMAIN, "MNNJNI", "%{public}s", message);
-    // MNN_PRINT writes directly to HiLog. The App's Native log reader only
-    // sees stdout/stderr, so report cache outcomes there as well.
+    // The Harmony App forwards its captured stdout to HiLog.
     std::fputs(message, stdout);
-    std::fflush(stdout);
 #else
     MNN_PRINT("%s", message);
 #endif
 }
+
+class OnlineNpuCompileNotice {
+public:
+    OnlineNpuCompileNotice() {
+        notifyOnlineNpuCompileBegin();
+        logBackendCache("[NPU_CACHE] compile_begin: 首次加载，在线编译中，请等待\n");
+    }
+    ~OnlineNpuCompileNotice() { logBackendCache("[NPU_CACHE] compile_end\n"); }
+};
 } // namespace MNN
 
 #endif

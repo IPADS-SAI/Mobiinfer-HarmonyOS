@@ -81,6 +81,7 @@ static inline void _llmOrigError(const char* msg) {
 #undef MNN_ERROR
 #define MNN_PRINT(format, ...)                                       \
     do {                                                             \
+        if (!MNNInferenceDebugLoggingEnabled()) break;               \
         char _log_buf[4096];                                         \
         snprintf(_log_buf, sizeof(_log_buf), format, ##__VA_ARGS__); \
         _llmOrigPrint(_log_buf);                                     \
@@ -1566,7 +1567,7 @@ void Llm::response(const ChatMessages& chat_prompts, std::ostream* os, const cha
             token_split++;
         }
         std::vector<int> delta(full_tokens.begin() + token_split, full_tokens.end());
-        printf("[prompt_cache] cached=%d, compare=%d, common=%d, token_split=%d, delta=%d\n",
+        MNN_PRINT("[PROMPT_CACHE] cached_chars=%d current_chars=%d common_chars=%d reused_tokens=%d new_tokens=%d\n",
                   (int)mCachedPromptText.size(), (int)prompt_for_compare.size(), (int)text_common, (int)token_split,
                   (int)delta.size());
 

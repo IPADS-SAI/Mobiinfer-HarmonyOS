@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <core/Macro.h>
+#include <core/BackendCacheLog.hpp>
 
 namespace MNN {
 namespace {
@@ -639,6 +640,7 @@ bool HiaiHclV600Runtime::buildAndLoad(const void* irData, size_t irSize, const s
         MNN_PRINT("MNN_HIAI_HCL_V600_AUDIT: tuning=AUTO objective=PERFORMANCE memory_reuse=LOW cache=%s\n",
                   tuningCacheDirectory.c_str());
     }
+    OnlineNpuCompileNotice compileNotice;
     const int32_t buildStatus = mImpl->buildV2(options, modelName.c_str(), irData, irSize, &mImpl->builtModel);
     mImpl->destroyBuildOptions(&options);
     if (buildStatus != kHiaiSuccess || mImpl->builtModel == nullptr) {

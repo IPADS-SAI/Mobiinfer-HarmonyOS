@@ -72,6 +72,7 @@ using Emit = std::function<void(const std::string&)>;
 class Backend {
 public:
     virtual ~Backend() = default;
+    virtual bool diagnosticsEnabled() const { return true; }
     virtual void configure(const BackendOptions&) {}
     virtual bool probe(const Graph& graph, std::string& error) = 0;
     virtual bool run(const Graph& graph, const std::vector<View>& inputs,

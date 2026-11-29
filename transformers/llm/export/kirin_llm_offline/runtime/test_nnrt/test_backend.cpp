@@ -211,6 +211,16 @@ int main(int argc, char** argv) {
         backend->configure(options); executorLimit = 4;
         calls.clear();
         float values[] = {1, 2}; std::vector<std::vector<float>> outputs;
+        external.name = "vision_full";
+        assert(backend->probe(external, error));
+        assert(backend->isResident(external.name));
+        assert(liveExecutors == 1 && liveTensors == 2);
+        assert(std::count(calls.begin(), calls.end(), "HMS_HiAIExecutor_InitWeights") == 1);
+        assert(backend->run(external, {{DType::F32, values, 2}}, outputs, error));
+        assert(std::count(calls.begin(), calls.end(), "HMS_HiAIExecutor_InitWeights") == 1);
+        backend->configure(options);
+        assert(!backend->isResident(external.name) && liveExecutors == 0 && liveTensors == 0);
+        calls.clear();
         for (int token = 0; token < 5; ++token) {
             for (const char* name : {"embedding_decode", "llm_decode_0", "lm_head"}) {
                 external.name = name;
@@ -236,7 +246,7 @@ int main(int argc, char** argv) {
         assert(!backend->probe(graph, error));
         assert(error.find("step=" + failure + " ret=OH_NN_FAILED(1)") != std::string::npos);
         assert(error.find(graph.path) != std::string::npos);
-        assert(logs.find("graph=embedding_decode level=load_begin") != std::string::npos);
+        assert(logs.find("graph=embedding_decode level=error") != std::string::npos);
         assert(logs.find("file_bytes=7") != std::string::npos);
         assert(calls.back() == name && compilationsDestroyed == 1);
     }
@@ -370,7 +380,9 @@ int main(int argc, char** argv) {
             assert(backend->run(part, {{DType::F32, values, 2}}, outputs, error));
         }
         assert(liveExecutors == 2);
-        assert(logs.find("previous_graph=llm_decode_0") == std::string::npos);
+        const auto firstDecoderLoad = logs.find("graph=llm_decode_0 level=graph_ready");
+        assert(firstDecoderLoad != std::string::npos);
+        assert(logs.find("graph=llm_decode_0 level=graph_ready", firstDecoderLoad + 1) == std::string::npos);
         assert(std::count(calls.begin(), calls.end(), "OH_NNCompilation_Build") == 8);
         backend->release();
     }
@@ -510,6 +522,24 @@ int main(int argc, char** argv) {
         backend->release(); failKvFormat = false;
         kvPath.clear(); expectedKv.clear(); kvPorts.clear();
         std::puts("SIMULATION: all 28 FP16 KV layers persist across phases, 224 MiB pool and 112 KiB delta writes");
+    }
+    {
+        bool debug = false;
+        std::string logs, error;
+        auto backend = createNnrtBackend([&](const std::string& msg) { logs += msg + "\n"; }, [&] { return debug; });
+        float input[] = {1, 2};
+        std::vector<std::vector<float>> output;
+        assert(backend->run(graph, {{DType::F32, input, 2}}, output, error));
+        assert(output == std::vector<std::vector<float>>({{2, 4}}) && logs.empty());
+        debug = true;
+        assert(backend->run(graph, {{DType::F32, input, 2}}, output, error));
+        assert(logs.find("level=run_timing cache_hit=1") != std::string::npos);
+        debug = false;
+        logs.clear();
+        Graph missing = graph;
+        missing.name = "missing_fixture";
+        missing.path += ".missing";
+        assert(!backend->probe(missing, error) && !error.empty() && logs.empty());
     }
     unlink(path);
     std::puts("PASS: NNRT call substitutes verify bounded residency, external weights, FP16/INT8 KV and cleanup");

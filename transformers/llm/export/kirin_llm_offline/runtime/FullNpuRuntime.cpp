@@ -12,9 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <fstream>
-#include <limits>
 #include <sstream>
 
 namespace KirinFullNpu {
@@ -107,7 +105,8 @@ struct Runtime::Impl {
     std::vector<float> weights, visionCos, visionSin;
     std::vector<std::string> llmPrefill, llmDecode, vision;
 
-    void trace(const std::string& text) { if (log) log("[FULL_NPU] " + text); }
+    bool diagnosticsEnabled() const { return log && (!debug || debug()); }
+    void trace(const std::string& text) { if (diagnosticsEnabled()) log("[FULL_NPU] " + text); }
     bool run(const std::string& name, const std::vector<View>& inputs,
              std::vector<std::vector<float>>& outputs, const Cancel& cancel, std::string& error) {
         if (cancel && cancel()) { error = "cancelled"; return false; }
@@ -119,27 +118,19 @@ struct Runtime::Impl {
             if (inputs[i].dtype != g.inputs[i].dtype || inputs[i].elements != g.inputs[i].elements() || !inputs[i].data) {
                 error = name + ": input contract mismatch for " + g.inputs[i].name; return false;
             }
-        auto begin = std::chrono::steady_clock::now();
+        const bool verbose = diagnosticsEnabled();
         bool ok = backend->run(g, inputs, outputs, error);
-        if (!ok) { error = name + ": " + error; trace("level=error " + error); return false; }
+        if (!ok) {
+            error = name + ": " + error;
+            if (verbose) trace("level=error " + error);
+            return false;
+        }
         if (outputs.size() != g.outputs.size()) { error = name + ": output count mismatch"; return false; }
         for (size_t i = 0; i < outputs.size(); ++i) {
             if (outputs[i].size() != g.outputs[i].elements()) { error = name + ": output shape mismatch"; return false; }
             for (float x : outputs[i]) if (!std::isfinite(x)) { error = name + ": nonfinite output"; return false; }
-            if (debug && debug()) {
-                float lo = std::numeric_limits<float>::infinity(), hi = -lo;
-                uint64_t hash = 1469598103934665603ULL;
-                for (float x : outputs[i]) {
-                    uint32_t bits; std::memcpy(&bits, &x, 4); hash = (hash ^ bits) * 1099511628211ULL;
-                    lo = std::min(lo, x); hi = std::max(hi, x);
-                }
-                trace("level=tensor graph=" + name + " output=" + g.outputs[i].name +
-                      " elements=" + std::to_string(outputs[i].size()) + " min=" + std::to_string(lo) +
-                      " max=" + std::to_string(hi) + " fnv64=" + std::to_string(hash));
-            }
         }
-        trace("level=exec_ok graph=" + name + " elapsed_ms=" + std::to_string(elapsed(begin)) +
-              " past=" + std::to_string(cache ? cache->length : 0));
+        if (verbose) trace("level=exec_ok graph=" + name + " past=" + std::to_string(cache ? cache->length : 0));
         return true;
     }
 
@@ -452,7 +443,6 @@ bool Runtime::load(const std::string& configPath, std::string& error, ResidencyB
     // Allocate the persistent KV only after all model probes finish, leaving
     // more memory available for the driver's initial model-loading peak.
     for (const auto& item : s.graphs) {
-        s.trace("level=probe_begin graph=" + item.first);
         if (!s.backend->probe(item.second, error)) {
             error = "graph=" + item.first + " " + error;
             s.trace("level=error " + error);
@@ -517,29 +507,30 @@ bool Runtime::response(const std::string& input, const Cancel& cancel, const Emi
     }
     if (offsets.size() != paths.size()) { error = "Image placeholder/path mismatch"; return fail(); }
     std::vector<std::vector<std::vector<float>>> images;
-    auto begin = std::chrono::steady_clock::now();
+    const bool verbose = s.diagnosticsEnabled();
+    const auto now = [verbose] {
+        return verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    };
+    auto begin = now();
     for (const auto& path : paths) {
         images.emplace_back(); if (!s.image(path, images.back(), cancel, error)) return fail();
     }
-    double visionMs = elapsed(begin);
+    double visionMs = verbose ? elapsed(begin) : 0;
     std::vector<float> cos, sin, hidden; int nextPosition;
     s.rope(ids, offsets, cos, sin, nextPosition);
-    begin = std::chrono::steady_clock::now();
+    begin = now();
     for (int offset = 0; offset < int(ids.size()); offset += s.p.prefill)
         if (!s.block(ids, offset, std::min(s.p.prefill, int(ids.size()) - offset), false,
                      cos, sin, offsets, images, hidden, cancel, error)) return fail();
-    double prefillMs = elapsed(begin);
+    double prefillMs = verbose ? elapsed(begin) : 0;
     s.backend->releaseGraphs(); // Drop prefill models; reuse their KV tensors in decode.
     int maximum = std::min(limit < 0 ? s.p.maxNewTokens : limit, s.p.capacity - int(ids.size()));
     int generated = 0; std::string pending;
-    begin = std::chrono::steady_clock::now();
+    begin = now();
     for (int step = 0; step < maximum; ++step) {
         std::vector<std::vector<float>> logits;
         if (!s.run("lm_head", {floats(hidden)}, logits, cancel, error)) return fail();
         int token = int(std::max_element(logits[0].begin(), logits[0].end()) - logits[0].begin());
-        if (s.debug && s.debug()) s.trace("level=sample step=" + std::to_string(step) +
-            " token_id=" + std::to_string(token) + " logit=" + std::to_string(logits[0][token]) +
-            " past=" + std::to_string(s.cache->length));
         if (s.tokenizer->is_stop(token)) break;
         pending += decodePiece(s.tokenizer.get(), token); ++generated;
         auto piece = takeUtf8(pending);
@@ -557,7 +548,7 @@ bool Runtime::response(const std::string& input, const Cancel& cancel, const Emi
     }
     auto tail = takeUtf8(pending, true);
     output += tail; if (emit && !tail.empty()) emit(tail);
-    s.trace("level=request_complete prompt_tokens=" + std::to_string(ids.size()) + " decode_tokens=" + std::to_string(generated) +
+    if (verbose) s.trace("level=request_complete prompt_tokens=" + std::to_string(ids.size()) + " decode_tokens=" + std::to_string(generated) +
             " vision_ms=" + std::to_string(visionMs) + " prefill_ms=" + std::to_string(prefillMs) +
             " decode_ms=" + std::to_string(elapsed(begin)) + " kv_length=" + std::to_string(s.cache->length));
     s.backend->release();
