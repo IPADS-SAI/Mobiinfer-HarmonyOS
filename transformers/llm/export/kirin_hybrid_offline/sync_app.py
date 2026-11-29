@@ -9,6 +9,8 @@ from pathlib import Path
 
 
 def sync(app, write=False):
+    if (app / "entry/src/main/cpp/inference_sdk/sdk.lock.json").is_file():
+        raise ValueError("This App consumes versioned SDK packages. Use scripts/update_inference_sdk.py with the SDK ZIP.")
     here = Path(__file__).resolve().parent
     root = here.parents[3]
     sources = {name: here / 'runtime' / name for name in

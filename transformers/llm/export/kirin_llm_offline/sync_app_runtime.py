@@ -11,6 +11,8 @@ import shutil
 
 
 def sync(app):
+    if (app / "entry/src/main/cpp/inference_sdk/sdk.lock.json").is_file():
+        raise ValueError("This App consumes versioned SDK packages. Use scripts/update_inference_sdk.py with the SDK ZIP.")
     here = Path(__file__).resolve().parent
     repo = here.parents[3]
     target = app / "entry/src/main/cpp/full_npu"

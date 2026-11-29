@@ -1,0 +1,4 @@
+{
+  global: mobi_*_v1; mobi_abi_version;
+  local: *;
+};

@@ -115,7 +115,7 @@ git clone --branch coevomind-app --single-branch \
   https://github.com/doulujiyao12/mobiinfra-oh.git
 ```
 
-使用 DevEco Studio 打开工程，按下方[编译与集成](#编译与集成)准备原生库后，编译并安装应用。
+已接入 SDK 的 App 工程可直接用 DevEco Studio 编译安装。升级推理库时，见[编译与集成](#编译与集成)。
 
 ## 模型下载
 
@@ -158,11 +158,11 @@ print(f"{model_dir}/config.json")
 
 ### 需要准备的工具
 
-**编译推理库与 App、编译离线模型是两个独立流程。** 使用已发布的模型包时，只需准备前两项；自行生成 OMC 时再准备 DDK-tools 和芯片插件。
+**编译推理库与 App、编译离线模型是两个独立流程。** 使用已打包的推理 SDK 编译 App 时，准备 DevEco Studio 配套 SDK 即可。自行编译推理引擎还需 CANN Kit，自行生成 OMC 再准备 DDK-tools 和芯片插件。
 
 | 工具包 | 用途 | 获取方式 |
 | --- | --- | --- |
-| **DevEco Studio 配套 HarmonyOS SDK** | `openharmony/native/` 提供交叉编译工具链与 NNRT；`hms/native/` 提供 App 使用的 CANN Kit 系统接口 | [华为开发者网站](https://developer.huawei.com/consumer/cn/)，通过 SDK Manager 安装 |
+| **DevEco Studio 配套 HarmonyOS SDK** | `openharmony/native/` 提供交叉编译工具链与 NNRT；`hms/native/` 提供构建推理 SDK 所需的 CANN Kit 系统接口 | [华为开发者网站](https://developer.huawei.com/consumer/cn/)，通过 SDK Manager 安装 |
 | **CANN Kit 独立包** | `ddk/ai_ddk_lib/include/` 和 `lib64/` 提供 MNN 后端所需的 HiAI 头文件及 ARM64 库 | [CANN Kit / HiAI 下载页](https://developer.huawei.com/consumer/cn/doc/hiai-Library/ddk-download-0000001053590180) |
 | **DDK-tools**（可选） | OMG、DOPT、AscendC：用于离线模型量化与编译 | [环境准备指引](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/cannkit-preparations) |
 | **kirin9030-plugin**（可选） | 提供 Kirin9030 平台配置、算子及编译支持 | 在同一[环境准备指引](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/cannkit-preparations)中查找 |
@@ -171,14 +171,13 @@ print(f"{model_dir}/config.json")
 
 ### 只配置一个文件
 
-编辑 **[project/harmony/sdk_config.sh](project/harmony/sdk_config.sh)**，填写本机的工具包和 App 工程路径。配置项含义见文件内注释，主要需要确认：
+编辑 **[project/harmony/sdk_config.sh](project/harmony/sdk_config.sh)**，填写本机的工具包路径。配置项含义见文件内注释，主要需要确认：
 
 | 配置内容 | 指向哪里 |
 | --- | --- |
 | 工具存放目录 | 工具解压的统一目录，默认 `~/mobi-sdk` |
 | 压缩包目录 | 已下载的 ZIP 所在目录，默认 `~/mobi-sdk/downloads` |
 | HarmonyOS SDK 路径 | SDK Manager 安装的 **`openharmony` 目录**，对应配置文件中的 `HARMONY_HOME`；其下应存在 `native/build/cmake/ohos.toolchain.cmake` |
-| App 工程路径 | 上文克隆的 `mobiinfra-oh` / `coevomind-app` 工程，默认与本仓库同级 |
 
 默认识别的压缩包名称为：
 
@@ -218,48 +217,24 @@ HarmonyOS SDK 的实际安装位置以 SDK Manager 为准。例如，Windows 上
 
 ## 编译与集成
 
-> **Tips**：下载好上述工具包和模型后，后续的编译、模型权重导出等步骤可以交由 Agent 完成。手动配置较为繁琐，可让 Agent 根据本机环境配置并执行下述脚本。
+### 更新手机 App 的推理 SDK
 
-### 一键准备推理库与 App 依赖
+推理引擎源码维护在本仓库。每次升级只向 App 提供 **一个 ARM64 SDK ZIP 和对应的 SHA256**。发行包位于 `outputs/inference-sdk/mobi-inference-harmony-arm64-<版本>.zip`，打包步骤见 [SDK 构建说明](project/harmony/inference_sdk/README.md)。
 
-完成配置、下载 CANN Kit，并克隆上文的 App 工程后，在本仓库根目录执行：
-
-```bash
-bash project/harmony/setup.sh app
-```
-
-它依次完成：**解压 CANN Kit → 复制 HiAI 头文件和 ARM64 库 → 编译 `libMNN.so` → 同步 App 所需的库与公共头文件**。这条流程使用已发布的模型，不需要 DDK-tools 和芯片插件。
-
-完成后，使用 DevEco Studio 打开配置好的 App 工程，编译并安装 HAP。App 的 CMake 会生成并打包 **`libentry.so`**，无需额外手动复制。
-
-### 分步运行
-
-各步骤也可以独立执行，便于复用已有 SDK 或已编译的推理库：
-
-| 脚本 | 自动完成的工作 | 何时执行 |
-| --- | --- | --- |
-| [01_prepare_hiai.sh](project/harmony/01_prepare_hiai.sh) | 解压 CANN Kit；将头文件复制到 `source/backend/hiai/3rdParty/include/`，将 ARM64 库复制到 `3rdParty/arm64-v8a/` | 首次准备或切换 CANN Kit 后 |
-| [03_build_mnn.sh](project/harmony/03_build_mnn.sh) | 检查工具链与 HiAI 依赖；编译 ARM64 `libMNN.so` | 准备依赖后，或修改推理引擎后 |
-| [04_sync_app.sh](project/harmony/04_sync_app.sh) | 将 `libMNN.so`、HiAI 库复制到 App 的 `entry/libs/arm64-v8a/`，同步 MNN / LLM 公共头文件 | 推理库编译完成后 |
-
-```bash
-bash project/harmony/01_prepare_hiai.sh
-bash project/harmony/03_build_mnn.sh
-bash project/harmony/04_sync_app.sh
-```
-
-推理库默认生成在 `project/harmony/build_oh/libMNN.so`。已有编译好的 ARM64 库时，在配置文件中指定其构建目录，直接运行同步脚本即可。
-
-如果推理库在 Linux 编译、App 在 Windows 编译，可先同步到 Linux 上的 App 源码副本，再把更新后的工程传到 Windows 构建。
-
-App 编译还会从 DevEco 配套 SDK 解析系统接口：
-
-| 系统接口 | 来源 |
+| 包内文件 | App 中的用途 |
 | --- | --- |
-| `neural_network_runtime/neural_network_core.h`、`libneural_network_core.so` | HarmonyOS SDK 的 `openharmony/native/` |
-| `CANNKit/hiai_helper.h`、`CANNKit/hiai_options.h`、`libhiai_foundation.so` | HarmonyOS SDK 的 `hms/native/` |
+| `libmobi_inference.so`、`libMNN.so` | 推理接口和 MNN 引擎，放入 `entry/libs/arm64-v8a/` |
+| `libhiai.so`、`libhiai_ir.so`、`libhiai_ir_build.so`、`libhiai_ir_build_aipp.so` | 配套 HiAI 运行库，放入同一目录 |
+| `include/mobi_inference.h` | 公开 C 接口，放入 `entry/src/main/cpp/inference_sdk/include/` |
+| `manifest.json` | 更新脚本核对版本、ABI 和文件哈希，写入 App 的 `sdk.lock.json` |
 
-这里的 `CANNKit/` 系统头文件用于 App 桥接；独立 CANN Kit 包中的 `ddk/ai_ddk_lib/include/` 用于 MNN HiAI 后端。系统库使用 SDK 提供的链接库，手机系统提供运行实现。
+在 **App 仓库根目录**执行，ZIP 地址可用本地路径、HTTPS 或 `SSH别名:/远端路径`：
+
+```bash
+python3 scripts/update_inference_sdk.py "$SDK_ZIP" --sha256 "$SDK_SHA256"
+```
+
+随后用 DevEco Studio 编译 App，生成 `libentry.so` 和 HAP。模型配置、OMC 和模型权重随模型包单独分发。
 
 ### 一键安装离线模型编译工具（可选）
 
@@ -281,7 +256,7 @@ bash project/harmony/02_prepare_offline_tools.sh --extract-only
 
 ## 构建模型
 
-这一流程从用户指定的**原始模型、GPTQ 权重和校准数据**生成 App 可加载的完整模型目录。它与前面的 `setup.sh app`（编译 C++ 推理库）是两个入口。
+这一流程从用户指定的**原始模型、GPTQ 权重和校准数据**生成 App 可加载的完整模型目录。推理 SDK 的构建与更新见[编译与集成](#编译与集成)。
 
 当前脚本适配 **Mobi Qwen3-VL 2B**，GPTQ 输入使用上文提供的 **W8/group128** 模型。
 

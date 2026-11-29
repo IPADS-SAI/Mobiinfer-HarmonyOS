@@ -180,10 +180,15 @@ def check_build():
 
 def check_app():
     root = config_path("MOBI_APP_ROOT")
+    if (root / "entry/src/main/cpp/inference_sdk/sdk.lock.json").is_file():
+        require_files(root, ["scripts/update_inference_sdk.py", "entry/src/main/cpp/CMakeLists.txt"])
+        return
     require_files(root, ["entry/src/main/cpp/CMakeLists.txt", "entry/src/main/cpp/offline_npu2/OfflineNpu2.cpp"])
 
 
 def sync_app():
+    if (config_path("MOBI_APP_ROOT") / "entry/src/main/cpp/inference_sdk/sdk.lock.json").is_file():
+        raise ValueError("This App consumes versioned SDK packages. Use scripts/update_inference_sdk.py with the SDK ZIP.")
     check_app()
     root = config_path("MOBI_ROOT")
     require_files(root, ["include/MNN/Interpreter.hpp", "transformers/llm/engine/include/llm/llm.hpp",
